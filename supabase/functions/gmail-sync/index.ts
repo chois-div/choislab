@@ -101,6 +101,12 @@ function header(msg: GmailMessage, name: string) {
   return h ? h.value : '';
 }
 
+// 수신거부 헤더가 있거나 (광고) 제목이면 광고·뉴스레터로 보고 처음부터 "무시" 상태로 넣습니다.
+function isBulk(msg: GmailMessage) {
+  const subject = header(msg, 'Subject').trim();
+  return header(msg, 'List-Unsubscribe') !== '' || header(msg, 'Precedence').toLowerCase() === 'bulk' || subject.startsWith('(광고)');
+}
+
 async function getAccessToken() {
   const raw = Deno.env.get('GMAIL_OAUTH_B64');
   if (!raw) throw new Error('GMAIL_OAUTH_B64 secret is missing');
@@ -157,6 +163,7 @@ async function syncOnce() {
         sent_at: new Date(Number(m.internalDate)).toISOString(),
         has_attachments: acc.attach,
         fromParsed: from,
+        bulk: isBulk(m),
         snippet: decodeEntities(m.snippet ?? ''),
       };
     });
@@ -164,8 +171,8 @@ async function syncOnce() {
     const firstIn = rows.find((r) => r.direction === 'in') ?? rows[0];
     const last = rows[rows.length - 1];
     const prevCount = existing?.message_count ?? 0;
-    let status = existing?.status ?? 'new';
-    if (last.direction === 'in' && (!existing || messages.length > prevCount)) status = 'new';
+    let status = existing?.status ?? (firstIn.bulk ? 'ignored' : 'new');
+    if (existing && last.direction === 'in' && messages.length > prevCount && !firstIn.bulk) status = 'new';
     else if (last.direction === 'out' && (status === 'new' || status === 'seen')) status = 'replied';
 
     const threadRow = {
