@@ -236,6 +236,11 @@ button.kpi:hover { border-color: #34405a; }
 .daily .apptbl th, .daily .apptbl td { text-align: right; white-space: nowrap; }
 .daily .apptbl th:first-child, .daily .apptbl td:first-child { text-align: left; }
 .daily .apptbl th { position: sticky; top: 0; background: var(--raised); }
+.reply-box { display: flex; flex-direction: column; gap: 10px; padding: 16px 24px 4px; border-top: 1px solid var(--border); }
+.reply-box .confirm { border: 1px solid var(--warn); background: rgba(245,181,68,0.06); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.reply-box .confirm .row2 { display: flex; gap: 10px; font-size: 13px; }
+.reply-box .confirm .row2 .k { color: var(--muted); width: 64px; flex-shrink: 0; }
+.reply-box .btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .naver { display: flex; align-items: baseline; gap: 8px; padding: 12px 20px 0; font-size: 13px; }
 .naver b { color: var(--ok); font-size: 15px; }
 .naver .k { color: var(--muted); font-size: 12px; }
@@ -325,7 +330,7 @@ button.kpi:hover { border-color: #34405a; }
     { id: 'leads', label: '의뢰 현황', icon: 'M3 3v18h18M7 14l4-4 4 4 5-5' }
   ];
 
-  var state = { session: null, inquiries: [], projects: [], customers: [], applications: [], emails: [], mailMsgs: {}, mailSource: 'form', mailFilter: 'all', loaded: false, error: '', filter: 'all', pfilter: 'all', afilter: 'all', asearch: '', alimit: 50, lastApp: {}, traffic: { days: 30, cache: {}, loading: false, error: '' } };
+  var state = { session: null, inquiries: [], projects: [], customers: [], applications: [], emails: [], mailMsgs: {}, mailSource: 'form', mailFilter: 'all', mailReply: { id: '', text: '', confirming: false, sending: false }, loaded: false, error: '', filter: 'all', pfilter: 'all', afilter: 'all', asearch: '', alimit: 50, lastApp: {}, traffic: { days: 30, cache: {}, loading: false, error: '' } };
   var app = document.getElementById('app');
   var closePanel = null;
 
@@ -411,7 +416,7 @@ button.kpi:hover { border-color: #34405a; }
   }
   function signOut() {
     if (closePanel) closePanel();
-    saveSession(null); state.inquiries = []; state.projects = []; state.customers = []; state.applications = []; state.emails = []; state.mailMsgs = {}; state.traffic = { days: 30, cache: {}, loading: false, error: '' }; state.loaded = false; render();
+    saveSession(null); state.inquiries = []; state.projects = []; state.customers = []; state.applications = []; state.emails = []; state.mailMsgs = {}; state.mailReply = { id: '', text: '', confirming: false, sending: false }; state.traffic = { days: 30, cache: {}, loading: false, error: '' }; state.loaded = false; render();
   }
   function api(path, opts, retried) {
     opts = opts || {};
@@ -937,6 +942,49 @@ button.kpi:hover { border-color: #34405a; }
       })
       .catch(function (e) { btn.disabled = false; btn.textContent = '지금 가져오기'; toast('메일을 가져오지 못했어요. (' + (e.message || '') + ')'); });
   }
+  function refreshMail() {
+    return api('/functions/v1/gmail-sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {})
+      .then(function () { return rest('GET', 'email_threads?select=*&order=last_message_at.desc.nullslast&limit=300'); })
+      .then(function (rows) { state.emails = rows || []; state.mailMsgs = {}; });
+  }
+  function replySubject(m) { var s = (m.subject || '').trim(); return s.toLowerCase().indexOf('re:') === 0 ? s : 'Re: ' + s; }
+  function sendReply(m, btn) {
+    var r = state.mailReply;
+    if (r.sending || r.id !== m.id || !r.text.trim()) return;
+    r.sending = true; btn.disabled = true; btn.textContent = '보내는 중…';
+    api('/functions/v1/gmail-send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ thread_id: m.id, body: r.text }) })
+      .then(function (res) { return res.json().then(function (j) { if (!res.ok || j.ok === false) throw new Error(j && j.error ? j.error : 'HTTP ' + res.status); return j; }); })
+      .then(function (j) {
+        state.mailReply = { id: '', text: '', confirming: false, sending: false };
+        return refreshMail().then(function () { render(); toast(j.to + '에게 답장을 보냈어요.'); });
+      })
+      .catch(function (e) { r.sending = false; btn.disabled = false; btn.textContent = '발송'; toast('답장을 보내지 못했어요. 보내지지 않았는지 Gmail 보낸편지함을 확인해 주세요. (' + (e.message || '') + ')'); });
+  }
+  function replyBox(m) {
+    if (state.mailReply.id !== m.id) state.mailReply = { id: m.id, text: '', confirming: false, sending: false };
+    var r = state.mailReply;
+    var box = el('div', { class: 'reply-box' }, el('span', { class: 'lab', style: 'font-size:13px;font-weight:600;color:var(--text2)', text: '답장 쓰기' }));
+    if (!r.confirming) {
+      var ta = el('textarea', { class: 'input', 'aria-label': '답장 내용', maxlength: 10000, placeholder: '답장 내용을 입력하세요.' });
+      ta.value = r.text;
+      var next = el('button', { class: 'btn', type: 'button', text: '보내기 전 확인' });
+      next.disabled = !r.text.trim();
+      ta.addEventListener('input', function () { r.text = ta.value; next.disabled = !r.text.trim(); });
+      next.addEventListener('click', function () { if (r.text.trim()) { r.confirming = true; render(); } });
+      box.appendChild(ta);
+      box.appendChild(el('div', { class: 'btns' }, next));
+    } else {
+      var send = el('button', { class: 'btn', type: 'button', text: '발송' });
+      send.addEventListener('click', function () { sendReply(m, send); });
+      box.appendChild(el('div', { class: 'confirm' },
+        el('strong', { text: '아래 내용으로 발송합니다. 보낸 뒤에는 취소할 수 없어요.' }),
+        el('div', { class: 'row2' }, el('span', { class: 'k', text: '받는 사람' }), el('span', { text: m.from_name ? m.from_name + ' <' + m.from_email + '>' : m.from_email })),
+        el('div', { class: 'row2' }, el('span', { class: 'k', text: '제목' }), el('span', { text: replySubject(m) })),
+        el('div', { class: 'bubble', text: r.text })));
+      box.appendChild(el('div', { class: 'btns' }, el('button', { class: 'btn secondary', type: 'button', text: '← 수정', onclick: function () { if (!r.sending) { r.confirming = false; render(); } } }), send));
+    }
+    return box;
+  }
   function mailRow(m, selected, onclick) {
     return el('button', { class: 'row' + (selected ? ' selected' : ''), type: 'button', onclick: onclick },
       el('div', { class: 'top' }, m.status === 'new' ? el('span', { class: 'dot', 'aria-label': '신규' }) : null, el('span', { class: 'name', text: mailSender(m) }), mailBadge(m.status), el('span', { class: 'when', text: m.last_message_at ? when(m.last_message_at) : '' })),
@@ -959,6 +1007,7 @@ button.kpi:hover { border-color: #34405a; }
       el('div', { class: 'detail-head' }, el('h3', { text: m.subject || '(제목 없음)' }), mailBadge(m.status), el('span', { class: 'at', text: m.last_message_at ? '마지막 ' + full(m.last_message_at) : '' })),
       el('div', { class: 'grid3' }, kv('보낸 사람', m.from_name ? m.from_name + ' <' + m.from_email + '>' : m.from_email), kv('주고받은 메일', m.message_count + '통'), kv('유입', '메일')),
       body,
+      replyBox(m),
       el('div', { class: 'actions' }, el('span', { class: 'lbl', text: '상태' }), seg));
   }
   function mailView(sourceSeg) {
