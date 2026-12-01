@@ -325,7 +325,7 @@ button.kpi:hover { border-color: #34405a; }
     { id: 'leads', label: '의뢰 현황', icon: 'M3 3v18h18M7 14l4-4 4 4 5-5' }
   ];
 
-  var state = { session: null, inquiries: [], projects: [], customers: [], applications: [], loaded: false, error: '', filter: 'all', pfilter: 'all', afilter: 'all', asearch: '', alimit: 50, lastApp: {}, traffic: { days: 30, cache: {}, loading: false, error: '' } };
+  var state = { session: null, inquiries: [], projects: [], customers: [], applications: [], emails: [], mailMsgs: {}, mailSource: 'form', mailFilter: 'all', loaded: false, error: '', filter: 'all', pfilter: 'all', afilter: 'all', asearch: '', alimit: 50, lastApp: {}, traffic: { days: 30, cache: {}, loading: false, error: '' } };
   var app = document.getElementById('app');
   var closePanel = null;
 
@@ -411,7 +411,7 @@ button.kpi:hover { border-color: #34405a; }
   }
   function signOut() {
     if (closePanel) closePanel();
-    saveSession(null); state.inquiries = []; state.projects = []; state.customers = []; state.applications = []; state.traffic = { days: 30, cache: {}, loading: false, error: '' }; state.loaded = false; render();
+    saveSession(null); state.inquiries = []; state.projects = []; state.customers = []; state.applications = []; state.emails = []; state.mailMsgs = {}; state.traffic = { days: 30, cache: {}, loading: false, error: '' }; state.loaded = false; render();
   }
   function api(path, opts, retried) {
     opts = opts || {};
@@ -446,7 +446,9 @@ button.kpi:hover { border-color: #34405a; }
     };
     return Promise.all(Object.keys(q).map(function (k) {
       return rest('GET', q[k]).then(function (rows) { state[k] = rows || []; }).catch(function (e) { state.error = '데이터를 불러오지 못했습니다. (' + (e.message || '') + ')'; });
-    })).then(function () { state.loaded = true; });
+    })).then(function () {
+      return rest('GET', 'email_threads?select=*&order=last_message_at.desc.nullslast&limit=300').then(function (rows) { state.emails = rows || []; }).catch(function () { state.emails = []; });
+    }).then(function () { state.loaded = true; });
   }
   function reload() { return loadAll().then(render); }
   function fail(e, fallback) {
@@ -490,8 +492,9 @@ button.kpi:hover { border-color: #34405a; }
   function isHot(p) { var n = dayDiff(p.due_date); return n !== null && n <= 7 && p.stage !== 'done' && p.stage !== 'hold'; }
   function planSoon(p) { var n = dayDiff(p.plan_expires_at); return n !== null && n <= 30 && p.stage !== 'hold'; }
   function counts() {
-    var c = { all: state.inquiries.length, new: 0, seen: 0, replied: 0, hold: 0 };
+    var c = { all: state.inquiries.length, new: 0, seen: 0, replied: 0, hold: 0, mailNew: 0 };
     state.inquiries.forEach(function (q) { if (c[q.status] !== undefined) c[q.status]++; });
+    state.emails.forEach(function (m) { if (m.status === 'new') c.mailNew++; });
     return c;
   }
   function projectById(id) { return state.projects.filter(function (p) { return p.id === id; })[0] || null; }
@@ -724,7 +727,7 @@ button.kpi:hover { border-color: #34405a; }
     var c = counts();
     var items = NAV.map(function (n) {
       var inner = [icon(n.icon), el('span', { class: 'grow', text: n.label })];
-      if (n.badge && c.new > 0) inner.push(el('span', { class: 'pill', text: String(c.new) }));
+      if (n.badge && c.new + c.mailNew > 0) inner.push(el('span', { class: 'pill', text: String(c.new + c.mailNew) }));
       if (n.soon) inner.push(el('span', { class: 'pill soon', text: '준비 중' }));
       if (n.href) return el('a', { class: 'nav-item', href: n.href }, inner);
       if (n.soon) return el('span', { class: 'nav-item disabled', 'aria-disabled': 'true' }, inner);
@@ -770,7 +773,7 @@ button.kpi:hover { border-color: #34405a; }
     return [
       pageHead('대시보드', '문의·프로젝트·입금 현황 요약입니다.'),
       el('div', { class: 'kpis' },
-        kpi('신규 문의', c.new, '확인하지 않은 문의', 'var(--blue)', '#/inbox'),
+        kpi('신규 문의', c.new + c.mailNew, '폼 ' + c.new + ' · 메일 ' + c.mailNew, 'var(--blue)', '#/inbox'),
         kpi('이번 주 마감', hotCount, '7일 이내·지난 마감 포함', hotCount ? 'var(--warn)' : null, '#/projects'),
         kpi('미수금 합계', won(unpaidSum), unpaidProjects + '개 프로젝트', unpaidSum ? 'var(--danger)' : null, '#/projects'),
         kpi('세금 항목 미발행', invPending, '발행 완료 전 항목', null, '#/projects'),
@@ -904,9 +907,93 @@ button.kpi:hover { border-color: #34405a; }
       el('div', { class: 'actions' }, el('span', { class: 'lbl', text: '상태' }), seg, conv));
   }
 
+  /* ----- mail inquiries (Gmail via gmail-sync) ----- */
+  var MAIL_STATUS = { new: STATUS.new, seen: STATUS.seen, replied: STATUS.replied, hold: STATUS.hold, ignored: { label: '무시', cls: 'neutral' } };
+  var MAIL_ORDER = ['new', 'seen', 'replied', 'hold', 'ignored'];
+  function mailBadge(status) { var s = MAIL_STATUS[status] || MAIL_STATUS.new; return el('span', { class: 'badge ' + s.cls, text: s.label }); }
+  function mailSender(m) { return m.from_name || m.from_email; }
+  function setMailStatus(id, status) {
+    var item = state.emails.filter(function (m) { return m.id === id; })[0];
+    if (!item || item.status === status) return Promise.resolve();
+    var prev = item.status;
+    item.status = status;
+    render();
+    return rest('PATCH', 'email_threads?id=eq.' + encodeURIComponent(id), { status: status }, 'return=minimal')
+      .catch(function () { item.status = prev; render(); toast('상태를 바꾸지 못했어요. 다시 시도해 주세요.'); });
+  }
+  function loadMailMessages(id) {
+    if (state.mailMsgs[id]) return;
+    state.mailMsgs[id] = 'loading';
+    rest('GET', 'email_messages?thread_id=eq.' + encodeURIComponent(id) + '&order=sent_at.asc').then(function (rows) { state.mailMsgs[id] = rows || []; })
+      .catch(function () { state.mailMsgs[id] = []; toast('메일 내용을 불러오지 못했어요.'); })
+      .then(function () { if (route().page === 'inbox') render(); });
+  }
+  function syncMail(btn) {
+    btn.disabled = true; btn.textContent = '가져오는 중…';
+    api('/functions/v1/gmail-sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok || j.ok === false) throw new Error(j && j.error ? j.error : 'HTTP ' + r.status); return j; }); })
+      .then(function (j) {
+        return rest('GET', 'email_threads?select=*&order=last_message_at.desc.nullslast&limit=300').then(function (rows) { state.emails = rows || []; state.mailMsgs = {}; render(); toast('새 메일 ' + (j.imported || 0) + '건, 갱신 ' + (j.updated || 0) + '건'); });
+      })
+      .catch(function (e) { btn.disabled = false; btn.textContent = '지금 가져오기'; toast('메일을 가져오지 못했어요. (' + (e.message || '') + ')'); });
+  }
+  function mailRow(m, selected, onclick) {
+    return el('button', { class: 'row' + (selected ? ' selected' : ''), type: 'button', onclick: onclick },
+      el('div', { class: 'top' }, m.status === 'new' ? el('span', { class: 'dot', 'aria-label': '신규' }) : null, el('span', { class: 'name', text: mailSender(m) }), mailBadge(m.status), el('span', { class: 'when', text: m.last_message_at ? when(m.last_message_at) : '' })),
+      el('div', { class: 'type', text: (m.subject || '(제목 없음)') + (m.message_count > 1 ? ' · ' + m.message_count + '통' : '') }),
+      el('div', { class: 'snip', text: m.snippet || '' }));
+  }
+  function mailDetail(m) {
+    var msgs = state.mailMsgs[m.id];
+    var body;
+    if (msgs === 'loading' || !msgs) body = el('div', { class: 'empty', text: '불러오는 중…' });
+    else body = el('div', { class: 'section' }, msgs.map(function (x) {
+      return el('div', { class: 'section' },
+        el('span', { class: 't', text: (x.direction === 'out' ? '보낸 메일 · ' : '받은 메일 · ') + x.from_addr + ' · ' + full(x.sent_at) + (x.has_attachments ? ' · 첨부 있음' : '') }),
+        el('div', { class: 'bubble', text: x.body_text || '(본문 없음)' }));
+    }));
+    var seg = el('div', { class: 'seg', role: 'group', 'aria-label': '상태 변경' }, MAIL_ORDER.map(function (s) {
+      return el('button', { type: 'button', class: m.status === s ? 'on' : '', 'aria-pressed': m.status === s ? 'true' : 'false', onclick: function () { setMailStatus(m.id, s); }, text: MAIL_STATUS[s].label });
+    }));
+    return el('div', { class: 'card detail' },
+      el('div', { class: 'detail-head' }, el('h3', { text: m.subject || '(제목 없음)' }), mailBadge(m.status), el('span', { class: 'at', text: m.last_message_at ? '마지막 ' + full(m.last_message_at) : '' })),
+      el('div', { class: 'grid3' }, kv('보낸 사람', m.from_name ? m.from_name + ' <' + m.from_email + '>' : m.from_email), kv('주고받은 메일', m.message_count + '통'), kv('유입', '메일')),
+      body,
+      el('div', { class: 'actions' }, el('span', { class: 'lbl', text: '상태' }), seg));
+  }
+  function mailView(sourceSeg) {
+    var r = route();
+    var counts = { all: 0 };
+    MAIL_ORDER.forEach(function (s) { counts[s] = 0; });
+    state.emails.forEach(function (m) { if (counts[m.status] !== undefined) counts[m.status]++; if (m.status !== 'ignored') counts.all++; });
+    var tabs = el('div', { class: 'tabs', role: 'tablist' }, [['all', '전체']].concat(MAIL_ORDER.map(function (s) { return [s, MAIL_STATUS[s].label]; })).map(function (tb) {
+      return el('button', { class: 'tab' + (state.mailFilter === tb[0] ? ' active' : ''), type: 'button', role: 'tab', 'aria-selected': state.mailFilter === tb[0] ? 'true' : 'false', onclick: function () { state.mailFilter = tb[0]; render(); }, text: tb[1] + ' ' + counts[tb[0]] });
+    }));
+    var rows = state.emails.filter(function (m) { return state.mailFilter === 'all' ? m.status !== 'ignored' : m.status === state.mailFilter; });
+    var mid = r.id.indexOf('m:') === 0 ? r.id.slice(2) : '';
+    var selected = state.emails.filter(function (m) { return m.id === mid; })[0] || null;
+    if (selected && selected.status === 'new') setMailStatus(selected.id, 'seen');
+    if (selected) loadMailMessages(selected.id);
+    var list = el('div', { class: 'card list' }, rows.length ? rows.map(function (m) { return mailRow(m, selected && selected.id === m.id, function () { go('#/inbox/m:' + m.id); }); }) : el('div', { class: 'empty', text: state.emails.length ? '해당 상태의 메일이 없어요.' : '아직 가져온 메일이 없어요. 메일 연동 설정 후 "지금 가져오기"를 눌러 주세요.' }));
+    var detail = selected ? el('div', { class: 'detail-col' }, el('button', { class: 'back', type: 'button', onclick: function () { go('#/inbox'); }, text: '← 목록으로' }), mailDetail(selected))
+      : el('div', { class: 'card empty detail detail-col', text: '왼쪽에서 메일을 선택해 주세요.' });
+    var syncBtn = el('button', { class: 'btn secondary', type: 'button', text: '지금 가져오기' });
+    syncBtn.addEventListener('click', function () { syncMail(syncBtn); });
+    return [
+      pageHead('문의함', '받은편지함(기본 탭)의 메일을 5분마다 가져옵니다. 자동 발송·알림 메일은 제외돼요.', el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' }, sourceSeg, syncBtn)),
+      tabs,
+      el('div', { class: 'inbox' + (selected ? ' has-selected' : '') }, list, detail)
+    ];
+  }
+
   function inboxView() {
     var r = route();
     var c = counts();
+    if (r.id.indexOf('m:') === 0) state.mailSource = 'mail';
+    var sourceSeg = el('div', { class: 'seg', role: 'group', 'aria-label': '문의 종류' }, [['form', '폼 문의 ' + c.new], ['mail', '메일 ' + c.mailNew]].map(function (s) {
+      return el('button', { type: 'button', class: state.mailSource === s[0] ? 'on' : '', 'aria-pressed': state.mailSource === s[0] ? 'true' : 'false', onclick: function () { state.mailSource = s[0]; go('#/inbox'); }, text: s[1] });
+    }));
+    if (state.mailSource === 'mail') return mailView(sourceSeg);
     var tabs = el('div', { class: 'tabs', role: 'tablist' }, [['all', '전체']].concat(ORDER.map(function (s) { return [s, STATUS[s].label]; })).map(function (t) {
       return el('button', { class: 'tab' + (state.filter === t[0] ? ' active' : ''), type: 'button', role: 'tab', 'aria-selected': state.filter === t[0] ? 'true' : 'false', onclick: function () { state.filter = t[0]; render(); }, text: t[1] + ' ' + c[t[0]] });
     }));
@@ -917,7 +1004,7 @@ button.kpi:hover { border-color: #34405a; }
     var detail = selected ? el('div', { class: 'detail-col' }, el('button', { class: 'back', type: 'button', onclick: function () { go('#/inbox'); }, text: '← 목록으로' }), detailEl(selected))
       : el('div', { class: 'card empty detail detail-col', text: '왼쪽에서 문의를 선택해 주세요.' });
     return [
-      pageHead('문의함', '홈페이지 문의 폼으로 접수된 문의입니다. 문의를 열면 자동으로 "확인" 상태가 됩니다.'),
+      pageHead('문의함', '홈페이지 문의 폼으로 접수된 문의입니다. 문의를 열면 자동으로 "확인" 상태가 됩니다.', sourceSeg),
       state.error ? el('div', { class: 'msg-error', role: 'alert', text: state.error }) : null,
       tabs,
       el('div', { class: 'inbox' + (selected ? ' has-selected' : '') }, list, detail)
